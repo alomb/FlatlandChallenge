@@ -1,4 +1,6 @@
 import random
+import csv
+import os
 
 import numpy as np
 import torch
@@ -12,8 +14,9 @@ except ImportError as e:
 
 from flatland.envs.observations import TreeObsForRailEnv
 from flatland.envs.predictions import ShortestPathPredictorForRailEnv
+from flatland.envs.rail_env import RailEnvActions
 
-from src.common.action_skipping_masking import get_action_masking
+from src.common.action_skipping_masking import get_action_masking, get_enhanced_action_masking
 from src.common.flatland_railenv import FlatlandRailEnv
 from src.common.utils import Timer, TensorBoardLogger
 from src.psppo.policy import PsPPOPolicy
@@ -24,7 +27,7 @@ def get_agent_ids(agents, malfunction_rate):
     max_malfunction_rate = 0.1 * 10
     max_value = max_speed + max_malfunction_rate
 
-    return {a.handle: (a.speed_data["speed"] + malfunction_rate * 10) / max_value for a in agents}
+    return {a.handle: (a.speed_counter.speed + malfunction_rate * 10) / max_value for a in agents}
 
 
 def train_multiple_agents(env_params, train_params):
@@ -45,6 +48,9 @@ def train_multiple_agents(env_params, train_params):
     # Training setup parameters
     n_episodes = train_params.n_episodes
     horizon = train_params.horizon
+
+    csv_log_path = getattr(train_params, "csv_log_path", None)
+    csv_rows = []
 
     # Set the seeds
     random.seed(seed)
@@ -135,7 +141,7 @@ def train_multiple_agents(env_params, train_params):
             """
             for agent in prev_obs:
                 # Create action mask
-                action_mask = get_action_masking(env, agent, action_size, train_params)
+                action_mask = get_enhanced_action_masking(env, agent, action_size, train_params)
 
                 # Fill action dict
                 # If agent is moving between two cells or trapped in a deadlock for the first time in the episode
@@ -208,7 +214,77 @@ def train_multiple_agents(env_params, train_params):
                                                    "reset": reset_timer,
                                                    "learn": learn_timer,
                                                    "train": training_timer})
-            ppo.reset_stats()
+
+            # Log metrics to WandB
+            if use_wandb and ppo.are_stats_ready():
+                wandb.log({
+                    "episode": episode,
+                    "metrics/score": env.env.normalized_score,
+                    "metrics/accumulated_score": np.mean(env.env.accumulated_normalized_score),
+                    "metrics/completion": env.env.completion_percentage,
+                    "metrics/accumulated_completion": np.mean(env.env.accumulated_completion),
+                    "metrics/deadlocks": env.env.deadlocks_percentage,
+                    "metrics/accumulated_deadlocks": np.mean(env.env.accumulated_deadlocks),
+                    "training/policy_loss": ppo.get_stat("policy_loss"),
+                    "training/value_loss": ppo.get_stat("value_loss"),
+                    "training/entropy_loss": ppo.get_stat("entropy_loss"),
+                    "training/total_loss": ppo.get_stat("total_loss"),
+                    "training/probs_ratio": ppo.get_stat("probs_ratio"),
+                    "training/advantage": ppo.get_stat("advantage"),
+                    "training/state_estimated_value": ppo.get_stat("state_estimated_value"),
+                    "actions/do_nothing": env.env.action_probs[RailEnvActions.DO_NOTHING],
+                    "actions/move_left": env.env.action_probs[RailEnvActions.MOVE_LEFT],
+                    "actions/move_forward": env.env.action_probs[RailEnvActions.MOVE_FORWARD],
+                    "actions/move_right": env.env.action_probs[RailEnvActions.MOVE_RIGHT],
+                    "actions/stop_moving": env.env.action_probs[RailEnvActions.STOP_MOVING],
+                    "timers/step": step_timer.get(),
+                    "timers/reset": reset_timer.get(),
+                    "timers/learn": learn_timer.get(),
+                })
+
+        csv_rows.append({
+            "episode": episode,
+            "score": float(env.env.normalized_score),
+            "accumulated_score": float(np.mean(env.env.accumulated_normalized_score)),
+            "completion": float(env.env.completion_percentage),
+            "accumulated_completion": float(np.mean(env.env.accumulated_completion)),
+            "deadlocks": float(env.env.deadlocks_percentage),
+            "accumulated_deadlocks": float(np.mean(env.env.accumulated_deadlocks)),
+            "policy_loss": float(ppo.get_stat("policy_loss")) if ppo.are_stats_ready() else None,
+            "value_loss": float(ppo.get_stat("value_loss")) if ppo.are_stats_ready() else None,
+            "entropy_loss": float(ppo.get_stat("entropy_loss")) if ppo.are_stats_ready() else None,
+            "total_loss": float(ppo.get_stat("total_loss")) if ppo.are_stats_ready() else None,
+            "probs_ratio": float(ppo.get_stat("probs_ratio")) if ppo.are_stats_ready() else None,
+            "advantage": float(ppo.get_stat("advantage")) if ppo.are_stats_ready() else None,
+            "state_estimated_value": float(ppo.get_stat("state_estimated_value")) if ppo.are_stats_ready() else None,
+            "action_do_nothing": float(env.env.action_probs[RailEnvActions.DO_NOTHING]),
+            "action_move_left": float(env.env.action_probs[RailEnvActions.MOVE_LEFT]),
+            "action_move_forward": float(env.env.action_probs[RailEnvActions.MOVE_FORWARD]),
+            "action_move_right": float(env.env.action_probs[RailEnvActions.MOVE_RIGHT]),
+            "action_stop_moving": float(env.env.action_probs[RailEnvActions.STOP_MOVING]),
+            "timer_step": float(step_timer.get()),
+            "timer_reset": float(reset_timer.get()),
+            "timer_learn": float(learn_timer.get()),
+            "timer_train": float(training_timer.get()),
+        })
+
+        ppo.reset_stats()
+
+    if csv_log_path:
+        csv_dir = os.path.dirname(csv_log_path)
+        if csv_dir:
+            os.makedirs(csv_dir, exist_ok=True)
+        fieldnames = list(csv_rows[0].keys()) if csv_rows else ["episode"]
+        with open(csv_log_path, "w", newline="", encoding="utf-8") as csv_file:
+            writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+            writer.writeheader()
+            if csv_rows:
+                writer.writerows(csv_rows)
+        print(f"Metrics CSV saved to {csv_log_path}")
+
+    # Save model sau khi train xong
+    ppo.save("gnn_model.pt")
+    print("Model saved to gnn_model.pt")
 
     return env.env.accumulated_normalized_score, \
            env.env.accumulated_completion, \
